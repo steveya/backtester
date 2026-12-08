@@ -22,6 +22,7 @@ nav:
   - Architecture: architecture.md
   - Guides:
       - Integration: guides/integration.md
+      - Nested sleeve evaluation: guides/nested-sleeve-evaluation.md
   - Development: development.md
   - API:
       - Overview: api/index.md
