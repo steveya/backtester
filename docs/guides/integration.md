@@ -156,7 +156,7 @@ decides which rates it can support and where they came from.
 `backtester.futures_positions.replay_futures_account` consumes a fixed
 opening account, resolved expiry terms, an account-scoped event journal and
 a timezone-aware cutoff. The strategy resolves canonical contract IDs and
-supplies each contract's settlement currency and price multiplier. The
+supplies each contract's settlement currency, multiplier, and exchange timezone. The
 opening checkpoint carries prior settlements for any open positions.
 Start the journal at sequence one with no outstanding opening orders. Use
 sequences consistently across a restart and freeze the opening snapshot and
@@ -179,7 +179,10 @@ now = datetime(2026, 6, 2, 15, tzinfo=timezone.utc)
 opening = OpeningAccount("paper", "USD", now, {"USD": Decimal("10000")})
 order = FuturesEvent("paper", 1, now, now, Order("rebalance-1", contract, 2))
 account = replay_futures_account(
-    opening, [ContractTerms(contract, "USD", Decimal("50"), 2)], [order], as_of=now
+    opening,
+    [ContractTerms(contract, "USD", Decimal("50"), "America/Chicago", 2)],
+    [order],
+    as_of=now,
 )
 assert account.positions == ()
 assert account.exposures[0].maximum == 2
@@ -187,16 +190,22 @@ assert account.exposures[0].maximum == 2
 
 Use `occurred_at` for the event's economic time and `available_at` for when
 the journal could have used it. The replay requires a contiguous visible
-sequence and ignores exact retransmissions of an execution ID. Conflicting
-executions, overfills and terminal status updates with unreconciled cumulative
-quantities raise errors. Submitted and pending-cancel orders retain signed
-leaves until fills or a matching terminal acknowledgment remove the exposure.
-A replacement uses a new ID after the old order's cancellation is confirmed.
+sequence and ignores exact retransmissions of an order or execution ID.
+Conflicting records, overfills and inconsistent cumulative quantities raise
+errors. When a terminal acknowledgment arrives ahead of its executions, the
+order stays in `awaiting_fills` and retains its full remaining exposure until
+the executions reconcile. A replacement uses a new ID after the old order's
+cancellation and confirmed fills agree. Use `cancel_rejected` for a declined
+cancellation request. Its economic timestamp distinguishes it from older
+requests and responses for the same order.
 For opposing orders, use the exposure minimum and maximum rather than the
 all-fills projection for worst-case checks.
 
-Fill and settlement records carry their exchange clearing dates. This lets a
-late fill revise the appropriate clearing calculation on a later replay,
+Fill and settlement records carry their exchange clearing dates. The ledger
+accepts fills assigned to their exchange-local trade date or its following
+date, and settlements dated to their exchange-local fixing date. Supply
+sessions within those bounds and use the exchange calendar when assigning
+dates. A late fill revises the relevant clearing calculation on a later replay,
 including a fill executed after the fixing time on the same clearing date.
 Variation comes from the previous settlement on opening lots and from the
 fill price on trades assigned to the current settlement cycle. With
@@ -207,8 +216,8 @@ Supply each clearing cycle required to reconstruct the cash history. [CME settle
 
 Native cash reflects posted variation and explicit cash fees. Futures orders
 and fills carry the actual trade prices and do not debit the contract notional.
-Margin requirements come from supplied account-level observations and are
-reported separately from cash. Cash movements use FX rates known by the
+Margin requirements carry their observation and availability timestamps and
+are reported separately from cash. Cash movements use FX rates known by the
 movement's availability and observed by its economic time. Current cash and
 margin use rates as of the replay cutoff. Missing or stale conversion rates
 leave affected reporting totals unavailable and preserve native amounts.
@@ -216,6 +225,7 @@ Use `fx_max_age` to set the freshness limit.
 
 Use `reconcile_positions` with a dated external position snapshot before
 planning new orders. Its diagnostics distinguish stale data, an unobserved
-snapshot, a snapshot predating a fill, the wrong account, and quantity
-differences. Use the resulting `ready` gate alongside working-order, risk,
-and margin checks in the strategy.
+snapshot, a snapshot predating a fill, the wrong account, unconfirmed fills,
+and quantity differences. Use the resulting `ready` gate alongside working-order,
+risk, and margin checks in the strategy. Use `account.to_record()` for a
+JSON-ready receipt that preserves monetary amounts as decimal strings.

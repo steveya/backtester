@@ -1,3 +1,4 @@
+import json
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -29,11 +30,11 @@ CL = "NYMEX/CL/2026-06"
 ZN = "CBOT/ZN/2026-06"
 ACCOUNT = "paper"
 TERMS = (
-    ContractTerms(ES, "USD", D("50"), 2),
-    ContractTerms(ES_NEXT, "USD", D("50"), 2),
-    ContractTerms(FESX, "EUR", D("10"), 2),
-    ContractTerms(CL, "USD", D("1000"), 2),
-    ContractTerms(ZN, "USD", D("1000"), 2),
+    ContractTerms(ES, "USD", D("50"), "America/Chicago", 2),
+    ContractTerms(ES_NEXT, "USD", D("50"), "America/Chicago", 2),
+    ContractTerms(FESX, "EUR", D("10"), "Europe/Berlin", 2),
+    ContractTerms(CL, "USD", D("1000"), "America/Chicago", 2),
+    ContractTerms(ZN, "USD", D("1000"), "America/Chicago", 2),
 )
 
 
@@ -180,6 +181,9 @@ def test_native_cash_historical_fx_and_current_margin_are_separate():
     assert result.cash_reporting == D("10062.40")
     assert result.initial_margin_reporting == D("130")
     assert result.maintenance_margin_reporting == D("91")
+    assert result.margin[0].observed_at == at(2, 18, 5)
+    assert result.margin[0].available_at == at(2, 18, 5)
+    assert json.loads(json.dumps(result.to_record()))["cash"] == {"EUR": "48", "USD": "10000"}
     stale = replay(events, fx_max_age=timedelta(days=1))
     assert stale.cash_reporting is None and stale.initial_margin_reporting is None
     assert stale.unpriced_currencies == ("EUR",)
@@ -210,7 +214,7 @@ def test_external_positions_gate_rejects_stale_future_and_mismatched_data():
 def test_cancel_ack_and_replacements_fail_closed_if_unreconciled():
     events = [event(1, 2, Order("o", ES, 3)), event(2, 2, fill("o", "x", 2, 1, "100"))]
     with pytest.raises(ValueError, match="cumulative fill"):
-        replay([*events, event(3, 2, OrderUpdate("o", "cancelled", filled_quantity=2))])
+        replay([*events, event(3, 2, OrderUpdate("o", "cancelled", filled_quantity=4))])
     with pytest.raises(ValueError, match="cancelled"):
         replay([*events, event(3, 2, Order("r", ES, 2, replaces_order_id="o"))])
     with pytest.raises(ValueError, match="execution ID"):
@@ -242,6 +246,169 @@ def test_terminal_update_and_replacement_respect_economic_event_clocks():
     )
     with pytest.raises(ValueError, match="Replacement requires"):
         replay([*entries, cancelled, premature_replacement])
+
+
+def test_late_fill_reconciles_early_cancellation_without_reopening_order():
+    cancelled = event(2, 2, OrderUpdate("a", "cancelled", filled_quantity=1), at_hour=13)
+    execution = event(3, 2, fill("a", "x", 2, 1, "100"), available=at(2, 14))
+    acknowledgment = event(
+        4, 2, OrderUpdate("a", "acknowledged", filled_quantity=0), available=at(2, 14, 1)
+    )
+    replacement = event(5, 2, Order("b", ES, 2, replaces_order_id="a"), at_hour=15)
+    repeated = replace(replacement, sequence=6, available_at=at(2, 16))
+    events = [
+        event(1, 2, Order("a", ES, 3)),
+        cancelled,
+        execution,
+        acknowledgment,
+        replacement,
+        repeated,
+    ]
+    pending = replay(events, as_of=at(2, 13, 30))
+    assert pending.positions == ()
+    assert pending.orders[0].status == "awaiting_fills"
+    assert pending.orders[0].unconfirmed_quantity == 1
+    assert pending.orders[0].remaining_quantity == 3
+    assert pending.exposures[0].maximum == 3
+    broker = ExternalPositions(ACCOUNT, at(2, 13, 25), at(2, 13, 26), ())
+    reconciliation = reconcile_positions(pending, broker, max_age=timedelta(minutes=10))
+    assert reconciliation.issues == ("unconfirmed_order_fills",)
+    assert not reconciliation.ready
+    with pytest.raises(ValueError, match="Replacement requires"):
+        replay([*events[:2], replace(replacement, sequence=3)])
+
+    caught_up = replay(events, as_of=at(2, 16))
+    assert caught_up.positions == (Position(ES, 1),)
+    assert [(order.status, order.remaining_quantity) for order in caught_up.orders] == [
+        ("cancelled", 0),
+        ("submitted", 2),
+    ]
+    broker = ExternalPositions(ACCOUNT, at(2, 15, 55), at(2, 15, 56), (Position(ES, 1),))
+    assert reconcile_positions(caught_up, broker, max_age=timedelta(minutes=10)).ready
+    assert caught_up.to_record() == replay(reversed(events), as_of=at(2, 16)).to_record()
+
+
+def test_early_filled_acknowledgment_waits_for_all_executions():
+    events = [
+        event(1, 2, Order("a", ES, -2)),
+        event(2, 2, OrderUpdate("a", "acknowledged", filled_quantity=1), at_hour=13),
+        event(3, 2, OrderUpdate("a", "filled", filled_quantity=2), at_hour=13),
+        event(4, 2, fill("a", "x", 2, 1, "100"), available=at(2, 14)),
+        event(5, 2, fill("a", "y", 2, 1, "102"), available=at(2, 15)),
+    ]
+    assert replay(events, as_of=at(2, 13, 2)).orders[0].unconfirmed_quantity == 1
+    partial = replay(events, as_of=at(2, 14))
+    assert partial.positions == (Position(ES, -1),)
+    assert partial.orders[0].status == "awaiting_fills"
+    assert partial.orders[0].unconfirmed_quantity == 1
+    assert partial.exposures[0].minimum == -2
+    settled = replay(events)
+    assert settled.positions == (Position(ES, -2),)
+    assert settled.orders[0].status == "filled"
+    assert settled.orders[0].unconfirmed_quantity == 0
+    with pytest.raises(ValueError, match="deferred terminal report"):
+        replay([*events[:4], replace(events[4], occurred_at=at(2, 14))])
+
+
+def test_order_rejection_cannot_remove_acknowledged_pending_cancel_exposure():
+    submitted = event(1, 2, Order("a", ES, 3))
+    accepted = event(2, 2, OrderUpdate("a", "acknowledged", filled_quantity=0))
+    pending = event(3, 2, OrderUpdate("a", "cancel_pending", filled_quantity=0))
+    rejected = event(4, 2, OrderUpdate("a", "rejected", filled_quantity=0))
+    with pytest.raises(ValueError, match="Only an unfilled submitted order"):
+        replay([submitted, accepted, pending, rejected])
+    rejected_before_acceptance = replay(
+        [submitted, replace(pending, sequence=2), replace(rejected, sequence=3)]
+    )
+    assert rejected_before_acceptance.orders[0].status == "rejected"
+    with pytest.raises(ValueError, match="conflicts with a terminal report"):
+        replay(
+            [
+                submitted,
+                replace(pending, sequence=2),
+                replace(rejected, sequence=3),
+                replace(accepted, sequence=4, available_at=at(2, 13)),
+            ]
+        )
+
+
+def test_cancel_rejections_and_requests_replay_in_economic_time():
+    submitted = event(1, 2, Order("a", ES, 3))
+    accepted = event(2, 2, OrderUpdate("a", "acknowledged", filled_quantity=0))
+    request = event(3, 2, OrderUpdate("a", "cancel_pending", filled_quantity=0))
+    refusal = event(4, 2, OrderUpdate("a", "cancel_rejected", filled_quantity=0))
+    duplicate_refusal = replace(refusal, sequence=5, available_at=at(2, 13))
+    duplicate_request = replace(request, sequence=6, available_at=at(2, 14))
+    normal = replay([submitted, accepted, request, refusal, duplicate_refusal, duplicate_request])
+    out_of_order = replay(
+        [
+            submitted,
+            accepted,
+            replace(refusal, sequence=3),
+            replace(request, sequence=4, available_at=at(2, 12, 5)),
+        ]
+    )
+    assert normal.orders == out_of_order.orders
+    assert normal.orders[0].status == "working"
+    assert normal.exposures[0].maximum == 3
+    retry = event(5, 2, OrderUpdate("a", "cancel_pending"), at_hour=13)
+    stale_rejection = replace(refusal, sequence=6, available_at=at(2, 14))
+    assert (
+        replay([submitted, accepted, request, refusal, retry, stale_rejection]).orders[0].status
+        == "pending_cancel"
+    )
+
+
+def test_exchange_local_clearing_dates_bound_cash_and_allow_overnight_fills():
+    with pytest.raises(ValueError, match="Opening settlement date"):
+        replay(
+            [],
+            opening=OpeningAccount(
+                ACCOUNT,
+                "USD",
+                at(2, 23),
+                {},
+                (OpeningPosition(ES, 1, D("100"), date(2026, 6, 3)),),
+            ),
+        )
+    order = event(1, 2, Order("a", ES, 1))
+    overnight = event(2, 3, fill("a", "x", 3, 1, "100"), at_hour=0)
+    with pytest.raises(ValueError, match="Fill clearing date"):
+        replay([order, replace(overnight, payload=fill("a", "x", 9, 1, "100"))])
+    with pytest.raises(ValueError, match="Settlement clearing date"):
+        replay([order, overnight, event(3, 3, settle(ES, 4, "103"), at_hour=18)])
+    before_mark = replay([order, overnight], as_of=at(3, 1))
+    assert before_mark.positions == (Position(ES, 1),)
+    assert before_mark.cash["USD"] == D("10000")
+    result = replay([order, overnight, event(3, 3, settle(ES, 3, "103"), at_hour=18)])
+    assert result.cash["USD"] == D("10150")
+    assert result.cash_movements[0].clearing_date == date(2026, 6, 3)
+
+
+def test_malformed_journal_duplicates_are_rejected_before_deduplication():
+    order = event(1, 2, Order("a", ES, 2))
+    trade = event(2, 2, fill("a", "x", 2, 1, "100"))
+    malformed = replace(trade, payload=replace(trade.payload, quantity=True))
+    for events in ([trade, malformed], [malformed, trade], [trade, replace(malformed, sequence=3)]):
+        with pytest.raises(ValueError, match="integer"):
+            replay([order, *events])
+
+
+def test_margin_receipt_preserves_the_observation_clock_and_decimal_values():
+    current = event(1, 2, MarginRequirement("USD", D("100.00"), D("85.00")), at_hour=18)
+    late = event(2, 2, MarginRequirement("USD", D("200"), D("150")), available=at(3))
+    account = replay([late, current])
+    assert account.initial_margin_reporting == D("100")
+    assert account.to_record()["margin"] == [
+        {
+            "currency": "USD",
+            "initial": "100",
+            "maintenance": "85",
+            "observed_at": "2026-06-02T18:01:00+00:00",
+            "available_at": "2026-06-02T18:01:00+00:00",
+            "sequence": 1,
+        },
+    ]
 
 
 def test_missing_prior_settlement_cannot_post_to_a_later_clearing_date():

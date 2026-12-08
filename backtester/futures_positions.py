@@ -4,17 +4,26 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Context, Decimal, localcontext
 from types import MappingProxyType
-from typing import Literal
+from typing import Literal, cast
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 _ZERO = Decimal(0)
-_ACTIVE = {"submitted", "working", "pending_cancel"}
+_ACTIVE = {"submitted", "working", "pending_cancel", "awaiting_fills"}
 _TERMINAL = {"cancelled", "expired", "rejected", "filled"}
+Terminal = Literal["cancelled", "expired", "rejected", "filled"]
 Status = Literal[
-    "submitted", "working", "pending_cancel", "cancelled", "expired", "rejected", "filled"
+    "submitted",
+    "working",
+    "pending_cancel",
+    "awaiting_fills",
+    "cancelled",
+    "expired",
+    "rejected",
+    "filled",
 ]
 Update = Literal[
     "acknowledged",
@@ -34,11 +43,16 @@ class ContractTerms:
     contract_id: str
     currency: str
     multiplier: Decimal
+    exchange_timezone: str
     settlement_decimals: int | None = None
 
     def __post_init__(self) -> None:
         _label(self.contract_id, "contract ID")
         _currency(self.currency)
+        try:
+            ZoneInfo(_label(self.exchange_timezone, "exchange timezone"))
+        except ZoneInfoNotFoundError as exc:
+            raise ValueError("Contract terms require a known exchange timezone") from exc
         if _decimal(self.multiplier, "contract multiplier") <= 0:
             raise ValueError("Contract multiplier must be positive")
         if self.settlement_decimals is not None and _integer(self.settlement_decimals) < 0:
@@ -51,6 +65,9 @@ class ContractTerms:
                 Decimal(1).scaleb(-self.settlement_decimals), rounding=ROUND_HALF_UP
             )
         return amount
+
+    def _local_date(self, clock: datetime) -> date:
+        return clock.astimezone(ZoneInfo(self.exchange_timezone)).date()
 
 
 @dataclass(frozen=True)
@@ -142,6 +159,13 @@ class FuturesEvent:
 
 
 @dataclass(frozen=True)
+class TerminalReport:
+    status: Terminal
+    filled_quantity: int
+    occurred_at: datetime
+
+
+@dataclass(frozen=True)
 class WorkingOrder:
     order_id: str
     contract_id: str
@@ -152,6 +176,14 @@ class WorkingOrder:
     replaces_order_id: str | None = None
     latest_fill_at: datetime | None = None
     terminal_at: datetime | None = None
+    broker_filled_quantity: int = 0
+    pending_terminal: TerminalReport | None = None
+    acknowledged_at: datetime | None = None
+    latest_cancel_at: datetime | None = None
+
+    @property
+    def unconfirmed_quantity(self) -> int:
+        return max(0, self.broker_filled_quantity - self.filled_quantity)
 
     @property
     def remaining_quantity(self) -> int:
@@ -196,6 +228,16 @@ class CashMovement:
 
 
 @dataclass(frozen=True)
+class MarginObservation:
+    currency: str
+    initial: Decimal
+    maintenance: Decimal
+    observed_at: datetime
+    available_at: datetime
+    sequence: int
+
+
+@dataclass(frozen=True)
 class FuturesAccountSnapshot:
     account_id: str
     reporting_currency: str
@@ -208,10 +250,15 @@ class FuturesAccountSnapshot:
     cash: Mapping[str, Decimal]
     cash_reporting: Decimal | None
     cash_movements: tuple[CashMovement, ...]
-    margin: tuple[MarginRequirement, ...]
+    margin: tuple[MarginObservation, ...]
     initial_margin_reporting: Decimal | None
     maintenance_margin_reporting: Decimal | None
     unpriced_currencies: tuple[str, ...]
+
+    def to_record(self) -> dict[str, object]:
+        """Return a deterministic JSON-ready snapshot with exact decimal strings."""
+        row = asdict(replace(self, cash=dict(self.cash)))
+        return {key: _record_value(value) for key, value in row.items()}
 
 
 @dataclass(frozen=True)
@@ -239,9 +286,25 @@ class PositionReconciliation:
         return not self.issues and not self.differences
 
 
-def _label(value: str, field: str) -> None:
+def _label(value: str, field: str) -> str:
     if not isinstance(value, str) or not value or value.strip() != value:
         raise ValueError(f"{field} requires a nonempty identifier with no surrounding whitespace")
+    return value
+
+
+def _record_value(value: object) -> object:
+    if isinstance(value, date):
+        return value.isoformat()
+    if isinstance(value, Decimal):
+        if not value:
+            return "0"
+        fixed = format(value, "f")
+        return fixed.rstrip("0").rstrip(".") if "." in fixed else fixed
+    if isinstance(value, dict):
+        return {key: _record_value(item) for key, item in value.items()}
+    if isinstance(value, (tuple, list)):
+        return [_record_value(item) for item in value]
+    return value
 
 
 def _currency(value: str) -> None:
@@ -293,6 +356,53 @@ def _position_map(positions: Iterable[Position | OpeningPosition]) -> dict[str, 
     return quantities
 
 
+def _validate_event_payload(
+    payload: Order | OrderUpdate | Fill | Settlement | FXRate | MarginRequirement,
+) -> None:
+    if isinstance(payload, Order):
+        _label(payload.order_id, "order ID")
+        _label(payload.contract_id, "contract ID")
+        if not _integer(payload.quantity):
+            raise ValueError("Order quantity must be nonzero")
+        if payload.replaces_order_id is not None:
+            _label(payload.replaces_order_id, "replacement order ID")
+    elif isinstance(payload, OrderUpdate):
+        _label(payload.order_id, "order ID")
+        if payload.status not in _TERMINAL | {"acknowledged", "cancel_pending", "cancel_rejected"}:
+            raise ValueError("Invalid order update status")
+        if payload.filled_quantity is not None:
+            _integer(payload.filled_quantity)
+    elif isinstance(payload, Fill):
+        _label(payload.order_id, "order ID")
+        _label(payload.execution_id, "execution ID")
+        _clear_date(payload.clearing_date)
+        _decimal(payload.price, "fill price")
+        if _integer(payload.quantity) <= 0 or _decimal(payload.fee, "fill fee") < 0:
+            raise ValueError("Fill quantities must be positive and fees must be nonnegative")
+        if payload.fee_currency is not None:
+            _currency(payload.fee_currency)
+    elif isinstance(payload, Settlement):
+        _label(payload.contract_id, "contract ID")
+        _clear_date(payload.clearing_date)
+        _decimal(payload.price, "settlement price")
+    elif isinstance(payload, FXRate):
+        _currency(payload.currency)
+        if _decimal(payload.reporting_per_unit, "FX rate") <= 0:
+            raise ValueError("FX rates must be positive")
+    elif isinstance(payload, MarginRequirement):
+        _currency(payload.currency)
+        if (
+            min(
+                _decimal(payload.initial, "initial margin"),
+                _decimal(payload.maintenance, "maintenance margin"),
+            )
+            < 0
+        ):
+            raise ValueError("Margin requirements must be nonnegative")
+    else:
+        raise ValueError("Unsupported futures journal payload")
+
+
 def _visible_events(
     events: Iterable[FuturesEvent], account_id: str, opens_at: datetime, cutoff: datetime
 ) -> list[FuturesEvent]:
@@ -306,6 +416,7 @@ def _visible_events(
             raise ValueError("Journal events require the correct account and consistent clocks")
         if _integer(raw.sequence) < 1:
             raise ValueError("Journal sequence must be positive")
+        _validate_event_payload(raw.payload)
         event = replace(raw, occurred_at=occurred, available_at=available)
         if known.setdefault(event.sequence, event) != event:
             raise ValueError(f"Conflicting journal sequence {event.sequence}")
@@ -337,9 +448,15 @@ class _Mark:
 def _submit_order(
     order: Order, event_at: datetime, orders: dict[str, WorkingOrder], replaced: set[str]
 ) -> None:
-    _label(order.order_id, "order ID")
-    if order.order_id in orders or not _integer(order.quantity):
-        raise ValueError("Order IDs must be unique and order quantity must be nonzero")
+    if existing := orders.get(order.order_id):
+        if (
+            existing.contract_id,
+            existing.quantity,
+            existing.replaces_order_id,
+            existing.submitted_at,
+        ) != (order.contract_id, order.quantity, order.replaces_order_id, event_at):
+            raise ValueError(f"Conflicting order ID {order.order_id}")
+        return
     if order.replaces_order_id is not None:
         prior = orders.get(order.replaces_order_id)
         if (
@@ -362,70 +479,109 @@ def _submit_order(
     )
 
 
+def _finish_order(order: WorkingOrder, report: TerminalReport) -> WorkingOrder:
+    return replace(
+        order,
+        status=report.status,
+        terminal_at=report.occurred_at,
+        pending_terminal=None,
+    )
+
+
+def _terminal_report(
+    order: WorkingOrder, status: Terminal, quantity: int | None, occurred_at: datetime
+) -> WorkingOrder:
+    if quantity is None or not max(
+        order.filled_quantity, order.broker_filled_quantity
+    ) <= quantity <= abs(order.quantity):
+        raise ValueError(
+            "Terminal acknowledgment has an inconsistent broker cumulative fill quantity"
+        )
+    if status == "filled" and quantity != abs(order.quantity):
+        raise ValueError("Filled acknowledgment must report the full order quantity")
+    if order.latest_fill_at is not None and occurred_at < order.latest_fill_at:
+        raise ValueError("Terminal order update precedes a confirmed fill")
+    if order.status == status:
+        return order
+    if order.status in _TERMINAL:
+        raise ValueError("Conflicting terminal order status")
+    if status == "rejected" and (order.acknowledged_at is not None or quantity):
+        raise ValueError("Only an unfilled submitted order may be rejected")
+    report = TerminalReport(status, quantity, occurred_at)
+    if order.pending_terminal is not None:
+        if order.pending_terminal != report:
+            raise ValueError("Conflicting deferred terminal reports")
+        return order
+    order = replace(order, broker_filled_quantity=quantity)
+    if order.unconfirmed_quantity:
+        return replace(order, status="awaiting_fills", pending_terminal=report)
+    return _finish_order(order, report)
+
+
 def _update_order(order: WorkingOrder, update: OrderUpdate, occurred_at: datetime) -> WorkingOrder:
     status = update.status
+    confirmed = update.filled_quantity
     if status in _TERMINAL:
-        if (
-            update.filled_quantity is None
-            or _integer(update.filled_quantity) != order.filled_quantity
-        ):
-            raise ValueError(
-                "Terminal acknowledgment must reconcile broker cumulative fill quantity"
-            )
-        if order.status == status:
+        return _terminal_report(order, cast(Terminal, status), confirmed, occurred_at)
+    if confirmed is not None and not 0 <= confirmed <= abs(order.quantity):
+        raise ValueError("Order update has an invalid broker cumulative fill quantity")
+    if status == "acknowledged":
+        if order.status == "rejected":
+            raise ValueError("Working update conflicts with a terminal report")
+        accepted_at = min(occurred_at, order.acknowledged_at or occurred_at)
+        order = replace(order, acknowledged_at=accepted_at)
+    terminal_at = (
+        order.pending_terminal.occurred_at if order.pending_terminal else order.terminal_at
+    )
+    if terminal_at is not None:
+        known_fills = max(order.filled_quantity, order.broker_filled_quantity)
+        if occurred_at <= terminal_at and (confirmed is None or confirmed <= known_fills):
             return order
-        if order.status in _TERMINAL or status == "filled":
-            raise ValueError("Terminal order update conflicts with confirmed fills or status")
-        if order.latest_fill_at is not None and occurred_at < order.latest_fill_at:
-            raise ValueError("Terminal order update precedes a confirmed fill")
-        if status == "rejected" and (order.status != "submitted" or order.filled_quantity):
-            raise ValueError("Only an unfilled submitted order may be rejected")
-        return replace(order, status=status, terminal_at=occurred_at)
-    if (
-        update.filled_quantity is not None
-        and _integer(update.filled_quantity) != order.filled_quantity
-    ):
-        raise ValueError("Order update conflicts with confirmed cumulative fill quantity")
-    if order.status in _TERMINAL:
-        raise ValueError("Working update conflicts with a terminal order")
+        raise ValueError("Working update conflicts with a terminal report")
+    if confirmed is not None:
+        if confirmed < order.filled_quantity and (
+            order.latest_fill_at is None or occurred_at > order.latest_fill_at
+        ):
+            raise ValueError("Order update conflicts with confirmed cumulative fill quantity")
+        order = replace(order, broker_filled_quantity=max(order.broker_filled_quantity, confirmed))
     if status == "acknowledged":
         return replace(order, status="working") if order.status == "submitted" else order
+    # A cancel response supersedes a request when the broker timestamps tie.
+    if order.latest_cancel_at is not None and (
+        occurred_at < order.latest_cancel_at
+        or (occurred_at == order.latest_cancel_at and status == "cancel_pending")
+    ):
+        return order
     if status == "cancel_pending":
-        return replace(order, status="pending_cancel")
-    if status == "cancel_rejected" and order.status == "pending_cancel":
-        return replace(order, status="working")
-    raise ValueError("Invalid order transition")
+        return replace(order, status="pending_cancel", latest_cancel_at=occurred_at)
+    active_status: Status = (
+        "working" if order.acknowledged_at or order.filled_quantity else "submitted"
+    )
+    return replace(order, status=active_status, latest_cancel_at=occurred_at)
 
 
 def _apply_fill(
     order: WorkingOrder, fill: Fill, event: FuturesEvent
 ) -> tuple[WorkingOrder, _BookedFill]:
-    quantity = _integer(fill.quantity)
-    if order.status not in _ACTIVE or not 0 < quantity <= abs(order.remaining_quantity):
+    quantity = fill.quantity
+    if order.status not in _ACTIVE or quantity > abs(order.remaining_quantity):
         raise ValueError("Fill requires an active order and a quantity within the remaining lots")
-    _clear_date(fill.clearing_date)
-    _decimal(fill.price, "fill price")
-    if _decimal(fill.fee, "fill fee") < 0:
-        raise ValueError("Fill fees must be nonnegative")
-    if fill.fee_currency is not None:
-        _currency(fill.fee_currency)
     filled = order.filled_quantity + quantity
-    status: Status = order.status
-    if filled == abs(order.quantity):
-        status = "filled"
-    elif status == "submitted":
-        status = "working"
     booked = _BookedFill(
         event, fill, order.contract_id, quantity if order.quantity > 0 else -quantity
     )
     latest_fill = max(event.occurred_at, order.latest_fill_at or event.occurred_at)
-    return replace(
-        order,
-        filled_quantity=filled,
-        status=status,
-        latest_fill_at=latest_fill,
-        terminal_at=latest_fill if status == "filled" else None,
-    ), booked
+    order = replace(order, filled_quantity=filled, latest_fill_at=latest_fill)
+    if pending := order.pending_terminal:
+        if event.occurred_at > pending.occurred_at or filled > pending.filled_quantity:
+            raise ValueError("Execution conflicts with the deferred terminal report")
+        if filled == pending.filled_quantity:
+            return _finish_order(order, pending), booked
+    elif filled == abs(order.quantity):
+        return _finish_order(order, TerminalReport("filled", filled, latest_fill)), booked
+    elif order.status == "submitted":
+        order = replace(order, status="working")
+    return order, booked
 
 
 @dataclass(frozen=True)
@@ -602,6 +758,8 @@ def _replay(
             raise ValueError("Opening positions require known terms and nonzero quantities")
         _decimal(carry.settlement_price, "opening settlement price")
         _clear_date(carry.settlement_date)
+        if carry.settlement_date > specs[carry.contract_id]._local_date(opens_at):
+            raise ValueError("Opening settlement date is after the exchange-local checkpoint date")
     cash: dict[str, Decimal] = defaultdict(Decimal)
     for currency, amount in opening.cash.items():
         _currency(currency)
@@ -611,7 +769,7 @@ def _replay(
     executions: dict[str, _BookedFill] = {}
     marks: dict[str, dict[date, _Mark]] = defaultdict(dict)
     rates: dict[str, list[tuple[FuturesEvent, FXRate]]] = defaultdict(list)
-    allowances: dict[str, tuple[FuturesEvent, MarginRequirement]] = {}
+    allowances: dict[str, MarginObservation] = {}
     latest_position = opens_at
     journal = _visible_events(events, opening.account_id, opens_at, cutoff)
     for event in journal:
@@ -630,7 +788,11 @@ def _replay(
             if isinstance(payload, OrderUpdate):
                 orders[order_id] = _update_order(order, payload, event.occurred_at)
                 continue
-            _label(payload.execution_id, "execution ID")
+            local_date = specs[order.contract_id]._local_date(event.occurred_at)
+            if (payload.clearing_date - local_date).days not in (0, 1):
+                raise ValueError(
+                    "Fill clearing date must be the exchange-local trade day or its following day"
+                )
             if prior := executions.get(payload.execution_id):
                 if (prior.fill, prior.event.occurred_at) != (payload, event.occurred_at):
                     raise ValueError(f"Conflicting execution ID {payload.execution_id}")
@@ -649,8 +811,10 @@ def _replay(
         elif isinstance(payload, Settlement):
             if payload.contract_id not in specs:
                 raise ValueError(f"Unknown settlement contract {payload.contract_id}")
-            _clear_date(payload.clearing_date)
-            _decimal(payload.price, "settlement price")
+            if payload.clearing_date != specs[payload.contract_id]._local_date(event.occurred_at):
+                raise ValueError(
+                    "Settlement clearing date must match its exchange-local fixing date"
+                )
             prior_mark = marks[payload.contract_id].setdefault(
                 payload.clearing_date, _Mark(event, payload)
             )
@@ -662,28 +826,20 @@ def _replay(
                     f"Conflicting settlement for {payload.contract_id} on {payload.clearing_date}"
                 )
         elif isinstance(payload, FXRate):
-            _currency(payload.currency)
-            if (
-                _decimal(payload.reporting_per_unit, "FX rate") <= 0
-                or payload.currency == opening.reporting_currency
-            ):
-                raise ValueError("FX rates require a positive rate for a non-reporting currency")
+            if payload.currency == opening.reporting_currency:
+                raise ValueError("FX rate requires a non-reporting currency")
             rates[payload.currency].append((event, payload))
         elif isinstance(payload, MarginRequirement):
-            _currency(payload.currency)
-            if (
-                min(
-                    _decimal(payload.initial, "initial margin"),
-                    _decimal(payload.maintenance, "maintenance margin"),
-                )
-                < 0
-            ):
-                raise ValueError("Margin requirements must be nonnegative")
             current = allowances.get(payload.currency)
-            if current is None or event.occurred_at >= current[0].occurred_at:
-                allowances[payload.currency] = (event, payload)
-        else:
-            raise ValueError("Unsupported futures journal payload")
+            if current is None or event.occurred_at >= current.observed_at:
+                allowances[payload.currency] = MarginObservation(
+                    payload.currency,
+                    payload.initial,
+                    payload.maintenance,
+                    event.occurred_at,
+                    event.available_at,
+                    event.sequence,
+                )
 
     native: list[_NativeMovement] = []
     fills: dict[str, dict[date, list[_BookedFill]]] = defaultdict(lambda: defaultdict(list))
@@ -721,7 +877,7 @@ def _replay(
     for movement in movements:
         cash[movement.currency] += movement.amount
     ordered = tuple(orders[key] for key in sorted(orders))
-    margin = tuple(allowances[key][1] for key in sorted(allowances))
+    margin = tuple(allowances[key] for key in sorted(allowances))
     missing: set[str] = set()
     return FuturesAccountSnapshot(
         account_id=opening.account_id,
@@ -775,6 +931,8 @@ def reconcile_positions(
         issues.append("stale_snapshot")
     if observed < state.latest_position_at:
         issues.append("snapshot_precedes_fill")
+    if any(order.unconfirmed_quantity for order in state.orders):
+        issues.append("unconfirmed_order_fills")
     if external.account_id != state.account_id or available > state.as_of:
         return PositionReconciliation(tuple(issues), ())
     broker, ledger = _position_map(external.positions), _position_map(state.positions)
