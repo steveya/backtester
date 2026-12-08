@@ -180,6 +180,10 @@ def test_native_cash_historical_fx_and_current_margin_are_separate():
     assert [m.reporting_amount for m in result.cash_movements] == [D("-2.40"), D("60")]
     assert result.cash_reporting == D("10062.40")
     assert result.initial_margin_reporting == D("130")
+    assert result.reporting_rate("USD") == D("1")
+    assert result.reporting_rate("EUR") == D("1.30")
+    assert result.fx_rates[0].observed_at == at(3, 11, 6)
+    assert replay(events, as_of=at(2, 20)).reporting_rate("EUR") == D("1.20")
     assert result.maintenance_margin_reporting == D("91")
     assert result.margin[0].observed_at == at(2, 18, 5)
     assert result.margin[0].available_at == at(2, 18, 5)
@@ -187,6 +191,7 @@ def test_native_cash_historical_fx_and_current_margin_are_separate():
     stale = replay(events, fx_max_age=timedelta(days=1))
     assert stale.cash_reporting is None and stale.initial_margin_reporting is None
     assert stale.unpriced_currencies == ("EUR",)
+    assert stale.reporting_rate("EUR") is None
 
 
 def test_external_positions_gate_rejects_stale_future_and_mismatched_data():

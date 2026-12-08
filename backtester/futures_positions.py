@@ -238,6 +238,15 @@ class MarginObservation:
 
 
 @dataclass(frozen=True)
+class FXObservation:
+    currency: str
+    reporting_per_unit: Decimal
+    observed_at: datetime
+    available_at: datetime
+    sequence: int
+
+
+@dataclass(frozen=True)
 class FuturesAccountSnapshot:
     account_id: str
     reporting_currency: str
@@ -254,6 +263,15 @@ class FuturesAccountSnapshot:
     initial_margin_reporting: Decimal | None
     maintenance_margin_reporting: Decimal | None
     unpriced_currencies: tuple[str, ...]
+    fx_rates: tuple[FXObservation, ...] = ()
+
+    def reporting_rate(self, currency: str) -> Decimal | None:
+        """Return the fresh replay-cutoff conversion, including native currency parity."""
+        if currency == self.reporting_currency:
+            return Decimal(1)
+        return next(
+            (mark.reporting_per_unit for mark in self.fx_rates if mark.currency == currency), None
+        )
 
     def to_record(self) -> dict[str, object]:
         """Return a deterministic JSON-ready snapshot with exact decimal strings."""
@@ -644,11 +662,7 @@ class _FX:
     rates: dict[str, list[tuple[FuturesEvent, FXRate]]]
     max_age: timedelta | None
 
-    def value(
-        self, amount: Decimal, currency: str, when: datetime, known_at: datetime
-    ) -> Decimal | None:
-        if currency == self.reporting_currency or not amount:
-            return amount
+    def lookup(self, currency: str, when: datetime, known_at: datetime) -> FXObservation | None:
         latest = max(
             (
                 (event, rate)
@@ -662,7 +676,18 @@ class _FX:
             self.max_age is not None and when - latest[0].occurred_at > self.max_age
         ):
             return None
-        return amount * latest[1].reporting_per_unit
+        event, rate = latest
+        return FXObservation(
+            currency, rate.reporting_per_unit, event.occurred_at, event.available_at, event.sequence
+        )
+
+    def value(
+        self, amount: Decimal, currency: str, when: datetime, known_at: datetime
+    ) -> Decimal | None:
+        if currency == self.reporting_currency or not amount:
+            return amount
+        mark = self.lookup(currency, when, known_at)
+        return amount * mark.reporting_per_unit if mark is not None else None
 
     def movement(self, native: _NativeMovement) -> CashMovement:
         event = native.event
@@ -911,6 +936,11 @@ def _replay(
         if margin
         else None,
         unpriced_currencies=tuple(sorted(missing)),
+        fx_rates=tuple(
+            mark
+            for currency in sorted(rates)
+            if (mark := fx.lookup(currency, cutoff, cutoff)) is not None
+        ),
     )
 
 

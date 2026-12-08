@@ -153,6 +153,11 @@ decides which rates it can support and where they came from.
 
 ## Listed-futures account replay
 
+The replay snapshot exposes fresh reporting-currency conversion marks with
+their observation and availability clocks in `fx_rates`. Use
+`reporting_rate(currency)` for the same cutoff valuation in a downstream
+paper order or margin check.
+
 `backtester.futures_positions.replay_futures_account` consumes a fixed
 opening account, resolved expiry terms, an account-scoped event journal and
 a timezone-aware cutoff. The strategy resolves canonical contract IDs and
