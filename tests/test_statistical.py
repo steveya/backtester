@@ -70,3 +70,15 @@ class TestStrategyClustering:
             result.loc[result["strategy"] == "s1", "cluster"].values[0]
             == result.loc[result["strategy"] == "s2", "cluster"].values[0]
         )
+
+
+def test_paired_block_interval_is_deterministic_and_rejects_alignment_errors():
+    from backtester.statistical import paired_block_sharpe_interval
+
+    sample = pd.Series(np.linspace(-0.05, 0.05, 30))
+    assert paired_block_sharpe_interval(sample, sample, block_length=6, draws=100, seed=12) == (
+        0.0,
+        0.0,
+    )
+    with pytest.raises(ValueError, match="unaligned"):
+        paired_block_sharpe_interval(sample, sample.iloc[::-1], block_length=6, draws=100, seed=12)

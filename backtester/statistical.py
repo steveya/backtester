@@ -110,3 +110,41 @@ def strategy_clustering(
             "cluster": labels,
         }
     )
+
+
+def paired_block_sharpe_interval(
+    candidate: pd.Series,
+    baseline: pd.Series,
+    *,
+    block_length: int,
+    draws: int,
+    seed: int,
+    periods_per_year: int = 12,
+) -> tuple[float, float]:
+    """Percentile interval for paired Sharpe differences using circular blocks."""
+    n = len(candidate)
+    if (
+        not candidate.index.equals(baseline.index)
+        or not candidate.index.is_unique
+        or not candidate.index.is_monotonic_increasing
+        or not 1 <= block_length <= n
+        or draws < 1
+        or periods_per_year < 1
+    ):
+        raise ValueError("Invalid or unaligned series, block length, or resampling settings")
+    a, b = candidate.to_numpy(dtype=float), baseline.to_numpy(dtype=float)
+    if not np.isfinite(a).all() or not np.isfinite(b).all():
+        raise ValueError("Use the same complete sample for both strategies")
+    rng = np.random.default_rng(seed)
+    count = (n + block_length - 1) // block_length
+    starts = rng.integers(n, size=(draws, count, 1))
+    ix = ((starts + np.arange(block_length)) % n).reshape(draws, -1)[:, :n]
+    a_draws, b_draws = a[ix], b[ix]
+    a_std, b_std = a_draws.std(axis=1, ddof=1), b_draws.std(axis=1, ddof=1)
+    if (a_std <= 0).any() or (b_std <= 0).any() or n < 2:
+        raise ValueError("Bootstrap draws require positive return variance")
+    changes = np.sqrt(periods_per_year) * (
+        a_draws.mean(axis=1) / a_std - b_draws.mean(axis=1) / b_std
+    )
+    lo, hi = np.quantile(changes, [0.025, 0.975])
+    return float(lo), float(hi)

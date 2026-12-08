@@ -117,3 +117,19 @@ Run it from the repository root:
 ```bash
 python examples/execution_walkforward_synthetic.py
 ```
+
+## Signed-unit accounting
+
+Use `backtester.signed_unit_ledger` when the strategy specifies target weights but
+needs actual position units carried to later marks. All input prices must use
+one accounting currency. Pass dense reporting marks and sparse fills and
+targets indexed by the applicable reporting date. Each fill occurs before
+or at that day's mark. The application owns the mapping from eligible fill
+timestamps to reporting dates.
+
+The ledger sizes signed units from pre-fee equity, tracks cash, and marks
+held units through the next eligible trade. It returns net return, turnover,
+trading costs, modeled short financing, gross exposure and NAV. A zero
+target exits that position. The fee is a one-way charge on absolute traded
+notional. The optional short charge uses prior marked short exposure and
+whole elapsed days on an ACT/365 basis.
