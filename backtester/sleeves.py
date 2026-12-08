@@ -26,12 +26,16 @@ def sleeve_ledger(
     financing_bps: float,
     periods_per_year: int = 12,
     initial_weights: pd.Series | None = None,
+    target_available_at: pd.Series | None = None,
 ) -> SleeveLedger:
     """Book exposure from targets set before each return, with cash financing at period end.
 
     Turnover is the sum of absolute risky-sleeve trades as fractions of starting
     wealth. Sleeve NAV drifts with net returns. Allocator costs are paid from
-    cash and affect the denominator for the next portfolio weights.
+    cash and affect the denominator for the next portfolio weights. The caller
+    supplies targets aligned with the subsequent return periods. If availability
+    is supplied, each row index is its decision time and the target must be
+    available by then.
     """
     if (
         periods_per_year < 1
@@ -51,6 +55,16 @@ def sleeve_ledger(
         or not net.columns.equals(targets.columns)
     ):
         raise ValueError("Targets and return histories must be unique, ordered and aligned")
+    if target_available_at is not None:
+        if (
+            not isinstance(targets.index, pd.DatetimeIndex)
+            or not target_available_at.index.equals(targets.index)
+            or not pd.api.types.is_datetime64_any_dtype(target_available_at.dtype)
+            or target_available_at.isna().any()
+            or (target_available_at.dt.tz is None) != (targets.index.tz is None)
+            or (target_available_at > targets.index).any()
+        ):
+            raise ValueError("Each target must have been available by its decision time")
     weights = targets.to_numpy(dtype=float)
     gross_values, net_values = gross.to_numpy(dtype=float), net.to_numpy(dtype=float)
     if not np.isfinite(weights).all() or (weights < 0).any():

@@ -40,6 +40,22 @@ def test_missing_held_return_errors_but_unheld_missing_is_ignored():
         sleeve_ledger(target + 0.01, panel, panel, **costs)
 
 
+def test_target_clock_and_no_trade_from_drifted_weight():
+    dates = pd.date_range("2020-01-01", periods=2, freq="MS", tz="UTC")
+    ready = pd.Series(dates - pd.Timedelta(days=1), index=dates)
+    drift = 0.5 * 1.1 / 1.05
+    target = pd.DataFrame({"A": [0.5, drift]}, index=dates)
+    panel = pd.DataFrame({"A": [0.1, 0.0]}, index=dates)
+    costs = dict(turnover_bps=0.0, financing_bps=0.0)
+    result = sleeve_ledger(target, panel, panel, target_available_at=ready, **costs)
+    assert result.periods["turnover"].tolist() == pytest.approx([0.5, 0.0])
+    assert result.periods["cash_weight"].tolist() == pytest.approx([0.5, 1.0 - drift])
+    late = ready.copy()
+    late.iloc[1] = dates[1] + pd.Timedelta(seconds=1)
+    with pytest.raises(ValueError, match="available by its decision time"):
+        sleeve_ledger(target, panel, panel, target_available_at=late, **costs)
+
+
 def test_paired_block_interval_is_deterministic_and_rejects_alignment_errors():
     from backtester.statistical import paired_block_sharpe_interval
 
