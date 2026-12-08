@@ -133,3 +133,20 @@ trading costs, modeled short financing, gross exposure and NAV. A zero
 target exits that position. The fee is a one-way charge on absolute traded
 notional. The optional short charge uses prior marked short exposure and
 whole elapsed days on an ACT/365 basis.
+
+Use `reconcile_signed_units(marks, fills, targets, costs=ExecutionCosts(...))`
+for component attribution. The result has a reporting ledger and a trade log.
+`spread_bps`, `fee_bps` and `impact_bps` are one-way charges on the same
+absolute traded notional. Supply reference fill prices that exclude any
+charge you add there. The annual `short_financing_bps` uses the same ACT/365
+convention as the original ledger throughout the holding period.
+
+The ledger records cash, marked position value, absolute traded notional and
+each cash charge in the accounting currency. The trade log gives each asset's
+reference fill price, signed unit change, signed notional and attributed
+trade charges, indexed by the related reporting mark. Signed buy notional is positive and signed sale
+notional is negative. Reconcile ending cash by subtracting signed notional and
+all cash charges from beginning cash. Adding the marked position value gives
+NAV. `ExecutionCosts.trade_amounts` exposes the same trade-charge arithmetic
+for estimating costs on a proposed absolute notional. The application
+decides which rates it can support and where they came from.

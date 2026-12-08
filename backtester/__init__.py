@@ -44,7 +44,13 @@ from .result import (
     WalkForwardExecutionResult,
 )
 from .runner import BacktestRunner
-from .signed_units import signed_unit_ledger
+from .signed_units import (
+    ExecutionCosts,
+    SignedUnitExecution,
+    TradeCostAmounts,
+    reconcile_signed_units,
+    signed_unit_ledger,
+)
 from .walkforward import ExecutionEngine, ExecutionTargetGenerator, WalkForwardExecutionRunner
 
 __version__ = "0.1.0"
@@ -56,6 +62,10 @@ __all__ = [
     "linear_turnover_costs",
     "scenario_returns",
     "signed_unit_ledger",
+    "ExecutionCosts",
+    "SignedUnitExecution",
+    "TradeCostAmounts",
+    "reconcile_signed_units",
     # CV
     "CVScheme",
     "CVSplit",
