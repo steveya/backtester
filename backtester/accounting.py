@@ -52,11 +52,7 @@ def held_weights_from_rebalances(
     for date in active_dates:
         execution_date = _normalize_execution_date(execution_dates.loc[date])
         start = int(history.index.searchsorted(execution_date))
-        if (
-            apply_next_bar
-            and start < len(history.index)
-            and history.index[start] == execution_date
-        ):
+        if apply_next_bar and start < len(history.index) and history.index[start] == execution_date:
             start += 1
         start_positions.append(start)
 
@@ -97,11 +93,7 @@ def linear_turnover_costs(
     for date in active_dates:
         execution_date = _normalize_execution_date(execution_dates.loc[date])
         start = int(costs.index.searchsorted(execution_date))
-        if (
-            apply_next_bar
-            and start < len(costs.index)
-            and costs.index[start] == execution_date
-        ):
+        if apply_next_bar and start < len(costs.index) and costs.index[start] == execution_date:
             start += 1
         if start >= len(costs.index):
             continue
