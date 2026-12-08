@@ -1,0 +1,786 @@
+"""Account-scoped listed-futures positions, order exposure and settlement replay."""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field, replace
+from datetime import date, datetime, timedelta, timezone
+from decimal import ROUND_HALF_UP, Context, Decimal, localcontext
+from types import MappingProxyType
+from typing import Literal
+
+_ZERO = Decimal(0)
+_ACTIVE = {"submitted", "working", "pending_cancel"}
+_TERMINAL = {"cancelled", "expired", "rejected", "filled"}
+Status = Literal[
+    "submitted", "working", "pending_cancel", "cancelled", "expired", "rejected", "filled"
+]
+Update = Literal[
+    "acknowledged",
+    "cancel_pending",
+    "cancel_rejected",
+    "cancelled",
+    "expired",
+    "rejected",
+    "filled",
+]
+
+
+@dataclass(frozen=True)
+class ContractTerms:
+    """Value factor for a resolved expiry and optional normal futures rounding."""
+
+    contract_id: str
+    currency: str
+    multiplier: Decimal
+    settlement_decimals: int | None = None
+
+    def __post_init__(self) -> None:
+        _label(self.contract_id, "contract ID")
+        _currency(self.currency)
+        if _decimal(self.multiplier, "contract multiplier") <= 0:
+            raise ValueError("Contract multiplier must be positive")
+        if self.settlement_decimals is not None and _integer(self.settlement_decimals) < 0:
+            raise ValueError("Settlement decimals must be nonnegative")
+
+    def _money(self, price: Decimal) -> Decimal:
+        amount = price * self.multiplier
+        if self.settlement_decimals is not None:
+            return amount.quantize(
+                Decimal(1).scaleb(-self.settlement_decimals), rounding=ROUND_HALF_UP
+            )
+        return amount
+
+
+@dataclass(frozen=True)
+class Position:
+    contract_id: str
+    quantity: int
+
+
+@dataclass(frozen=True)
+class OpeningPosition:
+    contract_id: str
+    quantity: int
+    settlement_price: Decimal
+    settlement_date: date
+
+
+@dataclass(frozen=True)
+class OpeningAccount:
+    """Opening cash and carried lots already marked at their prior settlements."""
+
+    account_id: str
+    reporting_currency: str
+    as_of: datetime
+    cash: Mapping[str, Decimal] = field(default_factory=dict)
+    positions: tuple[OpeningPosition, ...] = ()
+
+
+@dataclass(frozen=True)
+class Order:
+    """Register an outstanding signed order before its broker acknowledgment."""
+
+    order_id: str
+    contract_id: str
+    quantity: int
+    replaces_order_id: str | None = None
+
+
+@dataclass(frozen=True)
+class OrderUpdate:
+    order_id: str
+    status: Update
+    filled_quantity: int | None = None
+
+
+@dataclass(frozen=True)
+class Fill:
+    """Confirmed execution. Quantity is absolute and inherits the order's side."""
+
+    order_id: str
+    execution_id: str
+    clearing_date: date
+    quantity: int
+    price: Decimal
+    fee: Decimal = _ZERO
+    fee_currency: str | None = None
+
+
+@dataclass(frozen=True)
+class Settlement:
+    contract_id: str
+    clearing_date: date
+    price: Decimal
+
+
+@dataclass(frozen=True)
+class FXRate:
+    currency: str
+    reporting_per_unit: Decimal
+
+
+@dataclass(frozen=True)
+class MarginRequirement:
+    """Supplied account-level initial and maintenance requirements in one currency."""
+
+    currency: str
+    initial: Decimal
+    maintenance: Decimal
+
+
+@dataclass(frozen=True)
+class FuturesEvent:
+    """An account journal event with separate effective and knowledge clocks."""
+
+    account_id: str
+    sequence: int
+    occurred_at: datetime
+    available_at: datetime
+    payload: Order | OrderUpdate | Fill | Settlement | FXRate | MarginRequirement
+
+
+@dataclass(frozen=True)
+class WorkingOrder:
+    order_id: str
+    contract_id: str
+    quantity: int
+    submitted_at: datetime
+    status: Status = "submitted"
+    filled_quantity: int = 0
+    replaces_order_id: str | None = None
+    latest_fill_at: datetime | None = None
+    terminal_at: datetime | None = None
+
+    @property
+    def remaining_quantity(self) -> int:
+        """Return signed live leaves, including submitted and pending-cancel orders."""
+        if self.status not in _ACTIVE:
+            return 0
+        sign = 1 if self.quantity > 0 else -1
+        return sign * (abs(self.quantity) - self.filled_quantity)
+
+
+@dataclass(frozen=True)
+class WorkingExposure:
+    contract_id: str
+    confirmed: int
+    buy_leaves: int
+    sell_leaves: int
+
+    @property
+    def minimum(self) -> int:
+        return self.confirmed - self.sell_leaves
+
+    @property
+    def maximum(self) -> int:
+        return self.confirmed + self.buy_leaves
+
+    @property
+    def if_all_fill(self) -> int:
+        return self.confirmed + self.buy_leaves - self.sell_leaves
+
+
+@dataclass(frozen=True)
+class CashMovement:
+    sequence: int
+    contract_id: str
+    clearing_date: date
+    kind: Literal["fee", "variation"]
+    currency: str
+    amount: Decimal
+    occurred_at: datetime
+    available_at: datetime
+    reporting_amount: Decimal | None
+
+
+@dataclass(frozen=True)
+class FuturesAccountSnapshot:
+    account_id: str
+    reporting_currency: str
+    as_of: datetime
+    last_sequence: int
+    latest_position_at: datetime
+    positions: tuple[Position, ...]
+    orders: tuple[WorkingOrder, ...]
+    exposures: tuple[WorkingExposure, ...]
+    cash: Mapping[str, Decimal]
+    cash_reporting: Decimal | None
+    cash_movements: tuple[CashMovement, ...]
+    margin: tuple[MarginRequirement, ...]
+    initial_margin_reporting: Decimal | None
+    maintenance_margin_reporting: Decimal | None
+    unpriced_currencies: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ExternalPositions:
+    account_id: str
+    observed_at: datetime
+    available_at: datetime
+    positions: tuple[Position, ...]
+
+
+@dataclass(frozen=True)
+class PositionDifference:
+    contract_id: str
+    ledger_quantity: int
+    broker_quantity: int
+
+
+@dataclass(frozen=True)
+class PositionReconciliation:
+    issues: tuple[str, ...]
+    differences: tuple[PositionDifference, ...]
+
+    @property
+    def ready(self) -> bool:
+        return not self.issues and not self.differences
+
+
+def _label(value: str, field: str) -> None:
+    if not isinstance(value, str) or not value or value.strip() != value:
+        raise ValueError(f"{field} requires a nonempty identifier with no surrounding whitespace")
+
+
+def _currency(value: str) -> None:
+    if (
+        not isinstance(value, str)
+        or len(value) != 3
+        or not value.isascii()
+        or not value.isalpha()
+        or not value.isupper()
+    ):
+        raise ValueError("Currency must be a three-letter uppercase code")
+
+
+def _integer(value: int) -> int:
+    if type(value) is not int:
+        raise ValueError("Sequences and contract quantities require integers")
+    return value
+
+
+def _decimal(value: Decimal, field: str) -> Decimal:
+    if not isinstance(value, Decimal) or not value.is_finite():
+        raise ValueError(f"{field} requires a finite Decimal")
+    return value
+
+
+def _utc(value: datetime) -> datetime:
+    if not isinstance(value, datetime) or value.utcoffset() is None:
+        raise ValueError("Journal and snapshot timestamps must be timezone-aware")
+    return value.astimezone(timezone.utc)
+
+
+def _clear_date(value: date) -> None:
+    if type(value) is not date:
+        raise ValueError("Clearing date requires a date without a time")
+
+
+def _require_age(value: timedelta) -> None:
+    if not isinstance(value, timedelta) or value < timedelta(0):
+        raise ValueError("Maximum age must be a nonnegative timedelta")
+
+
+def _position_map(positions: Iterable[Position | OpeningPosition]) -> dict[str, int]:
+    quantities = {}
+    for row in positions:
+        _label(row.contract_id, "contract ID")
+        if row.contract_id in quantities:
+            raise ValueError(f"Duplicate position for {row.contract_id}")
+        quantities[row.contract_id] = _integer(row.quantity)
+    return quantities
+
+
+def _visible_events(
+    events: Iterable[FuturesEvent], account_id: str, opens_at: datetime, cutoff: datetime
+) -> list[FuturesEvent]:
+    known: dict[int, FuturesEvent] = {}
+    for raw in events:
+        available = _utc(raw.available_at)
+        if available > cutoff:
+            continue
+        occurred = _utc(raw.occurred_at)
+        if raw.account_id != account_id or not opens_at <= occurred <= available:
+            raise ValueError("Journal events require the correct account and consistent clocks")
+        if _integer(raw.sequence) < 1:
+            raise ValueError("Journal sequence must be positive")
+        event = replace(raw, occurred_at=occurred, available_at=available)
+        if known.setdefault(event.sequence, event) != event:
+            raise ValueError(f"Conflicting journal sequence {event.sequence}")
+    result = sorted(known.values(), key=lambda event: event.sequence)
+    prior = opens_at
+    for expected, event in enumerate(result, start=1):
+        if event.sequence != expected or event.available_at < prior:
+            raise ValueError(
+                "Visible journal sequence must be contiguous and ordered by availability"
+            )
+        prior = event.available_at
+    return result
+
+
+@dataclass(frozen=True)
+class _BookedFill:
+    event: FuturesEvent
+    fill: Fill
+    contract_id: str
+    signed_quantity: int
+
+
+@dataclass(frozen=True)
+class _Mark:
+    event: FuturesEvent
+    settlement: Settlement
+
+
+def _submit_order(
+    order: Order, event_at: datetime, orders: dict[str, WorkingOrder], replaced: set[str]
+) -> None:
+    _label(order.order_id, "order ID")
+    if order.order_id in orders or not _integer(order.quantity):
+        raise ValueError("Order IDs must be unique and order quantity must be nonzero")
+    if order.replaces_order_id is not None:
+        prior = orders.get(order.replaces_order_id)
+        if (
+            prior is None
+            or prior.status != "cancelled"
+            or prior.order_id in replaced
+            or prior.terminal_at is None
+            or event_at < prior.terminal_at
+        ):
+            raise ValueError("Replacement requires a cancelled and previously unreplaced order")
+        if prior.contract_id != order.contract_id or (prior.quantity > 0) != (order.quantity > 0):
+            raise ValueError("Replacement must retain the original contract and side")
+        replaced.add(prior.order_id)
+    orders[order.order_id] = WorkingOrder(
+        order.order_id,
+        order.contract_id,
+        order.quantity,
+        event_at,
+        replaces_order_id=order.replaces_order_id,
+    )
+
+
+def _update_order(order: WorkingOrder, update: OrderUpdate, occurred_at: datetime) -> WorkingOrder:
+    status = update.status
+    if status in _TERMINAL:
+        if (
+            update.filled_quantity is None
+            or _integer(update.filled_quantity) != order.filled_quantity
+        ):
+            raise ValueError(
+                "Terminal acknowledgment must reconcile broker cumulative fill quantity"
+            )
+        if order.status == status:
+            return order
+        if order.status in _TERMINAL or status == "filled":
+            raise ValueError("Terminal order update conflicts with confirmed fills or status")
+        if order.latest_fill_at is not None and occurred_at < order.latest_fill_at:
+            raise ValueError("Terminal order update precedes a confirmed fill")
+        if status == "rejected" and (order.status != "submitted" or order.filled_quantity):
+            raise ValueError("Only an unfilled submitted order may be rejected")
+        return replace(order, status=status, terminal_at=occurred_at)
+    if (
+        update.filled_quantity is not None
+        and _integer(update.filled_quantity) != order.filled_quantity
+    ):
+        raise ValueError("Order update conflicts with confirmed cumulative fill quantity")
+    if order.status in _TERMINAL:
+        raise ValueError("Working update conflicts with a terminal order")
+    if status == "acknowledged":
+        return replace(order, status="working") if order.status == "submitted" else order
+    if status == "cancel_pending":
+        return replace(order, status="pending_cancel")
+    if status == "cancel_rejected" and order.status == "pending_cancel":
+        return replace(order, status="working")
+    raise ValueError("Invalid order transition")
+
+
+def _apply_fill(
+    order: WorkingOrder, fill: Fill, event: FuturesEvent
+) -> tuple[WorkingOrder, _BookedFill]:
+    quantity = _integer(fill.quantity)
+    if order.status not in _ACTIVE or not 0 < quantity <= abs(order.remaining_quantity):
+        raise ValueError("Fill requires an active order and a quantity within the remaining lots")
+    _clear_date(fill.clearing_date)
+    _decimal(fill.price, "fill price")
+    if _decimal(fill.fee, "fill fee") < 0:
+        raise ValueError("Fill fees must be nonnegative")
+    if fill.fee_currency is not None:
+        _currency(fill.fee_currency)
+    filled = order.filled_quantity + quantity
+    status: Status = order.status
+    if filled == abs(order.quantity):
+        status = "filled"
+    elif status == "submitted":
+        status = "working"
+    booked = _BookedFill(
+        event, fill, order.contract_id, quantity if order.quantity > 0 else -quantity
+    )
+    latest_fill = max(event.occurred_at, order.latest_fill_at or event.occurred_at)
+    return replace(
+        order,
+        filled_quantity=filled,
+        status=status,
+        latest_fill_at=latest_fill,
+        terminal_at=latest_fill if status == "filled" else None,
+    ), booked
+
+
+@dataclass(frozen=True)
+class _NativeMovement:
+    event: FuturesEvent
+    contract_id: str
+    clearing_date: date
+    kind: Literal["fee", "variation"]
+    currency: str
+    amount: Decimal
+    available_at: datetime
+
+
+def _settle(
+    spec: ContractTerms,
+    carry: OpeningPosition | None,
+    marks: dict[date, _Mark],
+    fills: dict[date, list[_BookedFill]],
+    opens_at: datetime,
+) -> Iterable[_NativeMovement]:
+    if not marks:
+        return
+    quantity = carry.quantity if carry is not None else 0
+    basis = quantity * spec._money(carry.settlement_price) if carry is not None else _ZERO
+    if carry is not None and min(marks) <= carry.settlement_date:
+        raise ValueError(f"Settlement predates the opening position mark for {spec.contract_id}")
+    latest_day = max(marks)
+    if any(day < latest_day and day not in marks for day in fills):
+        raise ValueError(
+            f"Earlier clearing date with fills is missing a settlement for {spec.contract_id}"
+        )
+    knowledge = prior_mark_at = opens_at
+    for day, mark in sorted(marks.items()):
+        if mark.event.occurred_at <= prior_mark_at:
+            raise ValueError("Settlement timestamps must advance in clearing date order")
+        prior_mark_at = mark.event.occurred_at
+        knowledge = max(knowledge, mark.event.available_at)
+        trades = fills.get(day, ())
+        for trade in trades:
+            quantity += trade.signed_quantity
+            basis += trade.signed_quantity * spec._money(trade.fill.price)
+            knowledge = max(knowledge, trade.event.available_at)
+        new_basis = quantity * spec._money(mark.settlement.price)
+        if quantity or trades:
+            yield _NativeMovement(
+                mark.event,
+                spec.contract_id,
+                day,
+                "variation",
+                spec.currency,
+                new_basis - basis,
+                knowledge,
+            )
+        basis = new_basis
+
+
+@dataclass(frozen=True)
+class _FX:
+    reporting_currency: str
+    rates: dict[str, list[tuple[FuturesEvent, FXRate]]]
+    max_age: timedelta | None
+
+    def value(
+        self, amount: Decimal, currency: str, when: datetime, known_at: datetime
+    ) -> Decimal | None:
+        if currency == self.reporting_currency or not amount:
+            return amount
+        latest = max(
+            (
+                (event, rate)
+                for event, rate in self.rates.get(currency, ())
+                if event.occurred_at <= when and event.available_at <= known_at
+            ),
+            key=lambda pair: (pair[0].occurred_at, pair[0].sequence),
+            default=None,
+        )
+        if latest is None or (
+            self.max_age is not None and when - latest[0].occurred_at > self.max_age
+        ):
+            return None
+        return amount * latest[1].reporting_per_unit
+
+    def movement(self, native: _NativeMovement) -> CashMovement:
+        event = native.event
+        return CashMovement(
+            event.sequence,
+            native.contract_id,
+            native.clearing_date,
+            native.kind,
+            native.currency,
+            native.amount,
+            event.occurred_at,
+            native.available_at,
+            self.value(native.amount, native.currency, event.occurred_at, native.available_at),
+        )
+
+
+def _reporting_total(
+    amounts: Iterable[tuple[str, Decimal]], fx: _FX, cutoff: datetime, missing: set[str]
+) -> Decimal | None:
+    total = _ZERO
+    complete = True
+    for currency, amount in amounts:
+        value = fx.value(amount, currency, cutoff, cutoff)
+        if value is None:
+            missing.add(currency)
+            complete = False
+        else:
+            total += value
+    return total if complete else None
+
+
+def _working_exposure(
+    holdings: dict[str, int], orders: Iterable[WorkingOrder]
+) -> tuple[WorkingExposure, ...]:
+    buys: dict[str, int] = defaultdict(int)
+    sells: dict[str, int] = defaultdict(int)
+    for order in orders:
+        if (quantity := order.remaining_quantity) > 0:
+            buys[order.contract_id] += quantity
+        elif quantity < 0:
+            sells[order.contract_id] -= quantity
+    contracts = sorted(
+        buys.keys() | sells.keys() | {key for key, value in holdings.items() if value}
+    )
+    return tuple(
+        WorkingExposure(key, holdings.get(key, 0), buys.get(key, 0), sells.get(key, 0))
+        for key in contracts
+    )
+
+
+def replay_futures_account(
+    opening: OpeningAccount,
+    contracts: Iterable[ContractTerms],
+    events: Iterable[FuturesEvent],
+    *,
+    as_of: datetime,
+    fx_max_age: timedelta | None = None,
+) -> FuturesAccountSnapshot:
+    """Replay the visible account journal and reconstruct clearing cash and exposure.
+
+    The opening snapshot and scoped exchange terms are fixed inputs to a replay.
+    Fills and settlements are allocated by the stated clearing date. FX valuation
+    uses economic and availability clocks. Replay starts at sequence one, with
+    no working orders carried into the opening snapshot.
+    """
+    with localcontext(Context(prec=50, rounding=ROUND_HALF_UP)):
+        return _replay(opening, contracts, events, as_of, fx_max_age)
+
+
+def _replay(
+    opening: OpeningAccount,
+    contracts: Iterable[ContractTerms],
+    events: Iterable[FuturesEvent],
+    as_of: datetime,
+    fx_max_age: timedelta | None,
+) -> FuturesAccountSnapshot:
+    _label(opening.account_id, "account ID")
+    _currency(opening.reporting_currency)
+    if fx_max_age is not None:
+        _require_age(fx_max_age)
+    cutoff, opens_at = _utc(as_of), _utc(opening.as_of)
+    if cutoff < opens_at:
+        raise ValueError("Account replay cutoff precedes the opening snapshot")
+    specs: dict[str, ContractTerms] = {}
+    for spec in contracts:
+        if spec.contract_id in specs:
+            raise ValueError(f"Duplicate contract terms for {spec.contract_id}")
+        specs[spec.contract_id] = spec
+    carried = {row.contract_id: row for row in opening.positions}
+    positions = _position_map(opening.positions)
+    for carry in carried.values():
+        if carry.contract_id not in specs or not carry.quantity:
+            raise ValueError("Opening positions require known terms and nonzero quantities")
+        _decimal(carry.settlement_price, "opening settlement price")
+        _clear_date(carry.settlement_date)
+    cash: dict[str, Decimal] = defaultdict(Decimal)
+    for currency, amount in opening.cash.items():
+        _currency(currency)
+        cash[currency] = _decimal(amount, "opening cash")
+    orders: dict[str, WorkingOrder] = {}
+    replaced: set[str] = set()
+    executions: dict[str, _BookedFill] = {}
+    marks: dict[str, dict[date, _Mark]] = defaultdict(dict)
+    rates: dict[str, list[tuple[FuturesEvent, FXRate]]] = defaultdict(list)
+    allowances: dict[str, tuple[FuturesEvent, MarginRequirement]] = {}
+    latest_position = opens_at
+    journal = _visible_events(events, opening.account_id, opens_at, cutoff)
+    for event in journal:
+        payload = event.payload
+        if isinstance(payload, Order):
+            if payload.contract_id not in specs:
+                raise ValueError(f"Unknown order contract {payload.contract_id}")
+            _submit_order(payload, event.occurred_at, orders, replaced)
+        elif isinstance(payload, (Fill, OrderUpdate)):
+            order_id = payload.order_id
+            if order_id not in orders or event.occurred_at < orders[order_id].submitted_at:
+                raise ValueError(
+                    f"Order activity requires a previously submitted order: {order_id}"
+                )
+            order = orders[order_id]
+            if isinstance(payload, OrderUpdate):
+                orders[order_id] = _update_order(order, payload, event.occurred_at)
+                continue
+            _label(payload.execution_id, "execution ID")
+            if prior := executions.get(payload.execution_id):
+                if (prior.fill, prior.event.occurred_at) != (payload, event.occurred_at):
+                    raise ValueError(f"Conflicting execution ID {payload.execution_id}")
+                continue
+            orders[order_id], booked = _apply_fill(order, payload, event)
+            if (
+                order.contract_id in carried
+                and payload.clearing_date <= carried[order.contract_id].settlement_date
+            ):
+                raise ValueError("Fill clearing date was already included in the opening position")
+            executions[payload.execution_id] = booked
+            positions[order.contract_id] = (
+                positions.get(order.contract_id, 0) + booked.signed_quantity
+            )
+            latest_position = max(latest_position, event.occurred_at)
+        elif isinstance(payload, Settlement):
+            if payload.contract_id not in specs:
+                raise ValueError(f"Unknown settlement contract {payload.contract_id}")
+            _clear_date(payload.clearing_date)
+            _decimal(payload.price, "settlement price")
+            prior_mark = marks[payload.contract_id].setdefault(
+                payload.clearing_date, _Mark(event, payload)
+            )
+            if (prior_mark.settlement, prior_mark.event.occurred_at) != (
+                payload,
+                event.occurred_at,
+            ):
+                raise ValueError(
+                    f"Conflicting settlement for {payload.contract_id} on {payload.clearing_date}"
+                )
+        elif isinstance(payload, FXRate):
+            _currency(payload.currency)
+            if (
+                _decimal(payload.reporting_per_unit, "FX rate") <= 0
+                or payload.currency == opening.reporting_currency
+            ):
+                raise ValueError("FX rates require a positive rate for a non-reporting currency")
+            rates[payload.currency].append((event, payload))
+        elif isinstance(payload, MarginRequirement):
+            _currency(payload.currency)
+            if (
+                min(
+                    _decimal(payload.initial, "initial margin"),
+                    _decimal(payload.maintenance, "maintenance margin"),
+                )
+                < 0
+            ):
+                raise ValueError("Margin requirements must be nonnegative")
+            current = allowances.get(payload.currency)
+            if current is None or event.occurred_at >= current[0].occurred_at:
+                allowances[payload.currency] = (event, payload)
+        else:
+            raise ValueError("Unsupported futures journal payload")
+
+    native: list[_NativeMovement] = []
+    fills: dict[str, dict[date, list[_BookedFill]]] = defaultdict(lambda: defaultdict(list))
+    for trade in executions.values():
+        fill, event = trade.fill, trade.event
+        fills[trade.contract_id][fill.clearing_date].append(trade)
+        if fill.fee:
+            currency = fill.fee_currency or specs[trade.contract_id].currency
+            native.append(
+                _NativeMovement(
+                    event,
+                    trade.contract_id,
+                    fill.clearing_date,
+                    "fee",
+                    currency,
+                    -fill.fee,
+                    event.available_at,
+                )
+            )
+    for contract_id, contract_marks in marks.items():
+        native.extend(
+            _settle(
+                specs[contract_id],
+                carried.get(contract_id),
+                contract_marks,
+                fills.get(contract_id, {}),
+                opens_at,
+            )
+        )
+    fx = _FX(opening.reporting_currency, rates, fx_max_age)
+    movements = tuple(
+        fx.movement(row)
+        for row in sorted(native, key=lambda row: (row.available_at, row.event.sequence))
+    )
+    for movement in movements:
+        cash[movement.currency] += movement.amount
+    ordered = tuple(orders[key] for key in sorted(orders))
+    margin = tuple(allowances[key][1] for key in sorted(allowances))
+    missing: set[str] = set()
+    return FuturesAccountSnapshot(
+        account_id=opening.account_id,
+        reporting_currency=opening.reporting_currency,
+        as_of=cutoff,
+        last_sequence=len(journal),
+        latest_position_at=latest_position,
+        positions=tuple(
+            Position(key, quantity) for key, quantity in sorted(positions.items()) if quantity
+        ),
+        orders=ordered,
+        exposures=_working_exposure(positions, ordered),
+        cash=MappingProxyType(dict(sorted(cash.items()))),
+        cash_reporting=_reporting_total(cash.items(), fx, cutoff, missing),
+        cash_movements=movements,
+        margin=margin,
+        initial_margin_reporting=_reporting_total(
+            ((row.currency, row.initial) for row in margin),
+            fx,
+            cutoff,
+            missing,
+        )
+        if margin
+        else None,
+        maintenance_margin_reporting=_reporting_total(
+            ((row.currency, row.maintenance) for row in margin),
+            fx,
+            cutoff,
+            missing,
+        )
+        if margin
+        else None,
+        unpriced_currencies=tuple(sorted(missing)),
+    )
+
+
+def reconcile_positions(
+    state: FuturesAccountSnapshot, external: ExternalPositions, *, max_age: timedelta
+) -> PositionReconciliation:
+    """Gate order planning on a recent, known, matching external position snapshot."""
+    _require_age(max_age)
+    observed, available = _utc(external.observed_at), _utc(external.available_at)
+    if available < observed:
+        raise ValueError("External availability must follow its observation")
+    issues = []
+    if external.account_id != state.account_id:
+        issues.append("account_mismatch")
+    if available > state.as_of:
+        issues.append("snapshot_not_known")
+    if state.as_of - observed > max_age:
+        issues.append("stale_snapshot")
+    if observed < state.latest_position_at:
+        issues.append("snapshot_precedes_fill")
+    if external.account_id != state.account_id or available > state.as_of:
+        return PositionReconciliation(tuple(issues), ())
+    broker, ledger = _position_map(external.positions), _position_map(state.positions)
+    differences = []
+    for key in sorted(broker.keys() | ledger.keys()):
+        local, reported = ledger.get(key, 0), broker.get(key, 0)
+        if local != reported:
+            differences.append(PositionDifference(key, local, reported))
+    return PositionReconciliation(tuple(issues), tuple(differences))
